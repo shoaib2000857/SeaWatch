@@ -75,3 +75,69 @@ def correlate_sar_with_ais(sar_detections, ais_positions):
         results.append(annotated)
 
     return results
+
+
+def detect_dark_vessels(db, run_id) -> list[dict]:
+    """Create SAR detections that cannot be matched to AIS as dark-vessel alerts."""
+    import json
+    from .config import settings
+    from .geo import haversine_km, point_in_bbox
+    from .models import AISPosition, DarkVesselAlert, RestrictedZone, SARDetection
+
+    db.query(DarkVesselAlert).filter(DarkVesselAlert.run_id == run_id).delete()
+    zone = db.query(RestrictedZone).filter(RestrictedZone.run_id == run_id).first()
+    zone_dict = {"min_lat": zone.min_lat, "max_lat": zone.max_lat, "min_lon": zone.min_lon, "max_lon": zone.max_lon}
+    detections = db.query(SARDetection).filter(SARDetection.run_id == run_id).all()
+    created = []
+    for det in detections:
+        start = det.timestamp - timedelta(minutes=settings.sar_match_window_minutes)
+        end = det.timestamp + timedelta(minutes=settings.sar_match_window_minutes)
+        candidates = db.query(AISPosition).filter(AISPosition.run_id == run_id, AISPosition.timestamp >= start, AISPosition.timestamp <= end).all()
+        nearest = None
+        nearest_distance = None
+        nearest_by_mmsi = {}
+        for pos in candidates:
+            dist = haversine_km(det.lat, det.lon, pos.lat, pos.lon)
+            if pos.mmsi not in nearest_by_mmsi or dist < nearest_by_mmsi[pos.mmsi][0]:
+                nearest_by_mmsi[pos.mmsi] = (dist, pos)
+            if nearest_distance is None or dist < nearest_distance:
+                nearest_distance = dist
+                nearest = pos
+        matched = any(dist <= settings.sar_match_distance_km for dist, _ in nearest_by_mmsi.values())
+        if matched or det.confidence < settings.dark_confidence_floor:
+            continue
+        inside_zone = point_in_bbox(det.lat, det.lon, zone_dict)
+        distance_bonus = min(nearest_distance / 20, 0.15) if nearest_distance is not None else 0.10
+        confidence = min(0.99, det.confidence + (0.10 if inside_zone else 0) + distance_bonus)
+        nearest_text = f"Nearest AIS vessel was MMSI {nearest.mmsi} at {nearest_distance:.1f} km." if nearest else "No AIS vessel was observed in the correlation time window."
+        zone_text = " Detection lies inside the restricted zone." if inside_zone else ""
+        reason = (
+            f"SAR detection confidence {det.confidence:.2f} at {det.lat:.3f}, {det.lon:.3f} had no AIS match "
+            f"within {settings.sar_match_distance_km:g} km and +/-{settings.sar_match_window_minutes} min. "
+            f"{nearest_text}{zone_text} Flagged as probable dark vessel."
+        )
+        evidence = {
+            "sar_detection_id": det.id,
+            "sar_confidence": det.confidence,
+            "inside_restricted_zone": inside_zone,
+            "nearest_ais_distance_km": nearest_distance,
+            "nearest_ais_mmsi": nearest.mmsi if nearest else None,
+            "matched_truth_mmsi": det.matched_truth_mmsi,
+            "is_false_positive": det.is_false_positive,
+        }
+        db.add(DarkVesselAlert(
+            run_id=run_id,
+            sar_detection_id=det.id,
+            predicted_mmsi=None,
+            timestamp=det.timestamp,
+            lat=det.lat,
+            lon=det.lon,
+            confidence=confidence,
+            reason=reason,
+            nearest_ais_distance_km=nearest_distance,
+            nearest_ais_mmsi=nearest.mmsi if nearest else None,
+            evidence_json=json.dumps(evidence),
+        ))
+        created.append({"sar_detection_id": det.id, "timestamp": det.timestamp, "lat": det.lat, "lon": det.lon, "confidence": confidence, "reason": reason, "nearest_ais_distance_km": nearest_distance, "nearest_ais_mmsi": nearest.mmsi if nearest else None, "evidence": evidence})
+    db.commit()
+    return created

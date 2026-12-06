@@ -1,89 +1,108 @@
-# SeaWatch MVP
+# SeaWatch
 
-Autonomous maritime-domain awareness prototype: AIS + simulated SAR fusion,
-behavioral anomaly detection, and dark-vessel correlation.
+SeaWatch is a local maritime-domain awareness prototype for AIS + simulated SAR fusion, behavioral anomaly detection, and dark-vessel correlation.
 
-## What this actually is (read before demoing it)
+## Honest Scope
 
-This MVP runs on **synthetic data**, not live feeds. That's a scope decision,
-not a shortcut you can quietly skip past:
+SeaWatch uses synthetic AIS/SAR data. It does not use live AIS feeds or real satellite imagery. Live AIS providers require access agreements/API keys, and SAR vessel detection requires large satellite datasets plus trained models.
 
-- **AIS**: real feeds (AISHub, Spire, MarineTraffic) require a receiver-sharing
-  agreement or a paid API key. `backend/generate_data.py` generates AIS-shaped
-  tracks with the same schema (mmsi, timestamp, lat, lon, sog, cog) a real feed
-  would produce, including a subset of vessels that go "dark" (AIS off) inside
-  a simulated restricted zone — the exact pattern illegal fishing takes.
-- **SAR/satellite**: real satellite vessel detection needs a model trained on
-  something like the **xView3-SAR** dataset (Sentinel-1 imagery, built
-  specifically for this dark-vessel problem) — multi-GB downloads unreachable
-  from a sandboxed environment. The generator simulates SAR "passes" that catch
-  a probabilistic fraction of dark vessels, plus a few false positives, so the
-  correlation logic has something realistic to chew on.
+What is real:
 
-**The pipeline architecture is written so both are swappable** without
-touching anomaly.py or darkvessel.py — see the "Swap-in path to production"
-notes in each file's docstring.
-
-## What's real, not simulated
-
-- The **anomaly detection logic** (AIS gap detection, physically-implausible
-  speed jump / spoofing-candidate detection, loitering detection, and an
-  IsolationForest over trajectory features) runs on the synthetic data exactly
-  as it would run on real AIS.
-- The **dark-vessel correlation algorithm** (space/time matching between SAR
-  detections and AIS tracks, with a confidence floor to separate "unmatched
-  because dark" from "unmatched because sensor noise") is the actual
-  detection logic, not a mock.
+- AIS gap, impossible speed jump, loitering, and IsolationForest anomaly detection.
+- SAR-to-AIS space/time correlation.
+- Explainable dark-vessel alerting.
+- FastAPI, SQLite storage, GeoJSON/CSV export, metrics, and a Next.js + Leaflet dashboard.
 
 ## Architecture
 
-```
-generate_data.py  →  main.py (/simulate/run)  →  SQLite
-                         │
-                         ├─ anomaly.py     (rule-based + IsolationForest)
-                         └─ darkvessel.py  (SAR ↔ AIS correlation)
-                         │
-                    FastAPI endpoints  →  frontend/index.html (Leaflet dashboard)
+```text
+Synthetic sensor generation
+  -> ingestion
+  -> SQLite
+  -> AIS anomaly engine
+  -> SAR/AIS dark-vessel correlation
+  -> FastAPI
+  -> Next.js Leaflet dashboard
 ```
 
-## Running it
+Synthetic-only truth lives in `backend/generate_data.py` and `backend/metrics.py`. Detection modules operate on AIS/SAR-shaped records so real feeds can be swapped in later.
+
+## Setup
 
 ```bash
-cd backend
-pip install -r ../requirements.txt --break-system-packages   # if on a managed system, drop that flag
-uvicorn main:app --host 0.0.0.0 --port 8811
+pip install -r requirements.txt
+cd frontend
+npm install
 ```
 
-Then open `frontend/index.html` in a browser (it talks to `http://127.0.0.1:8811`).
-Click **Re-run Simulation** to regenerate a fresh synthetic scenario.
+## Run Backend
 
-API docs: `http://127.0.0.1:8811/docs` (FastAPI auto-generated Swagger UI).
+From the repo root:
 
-## Known limitations / what an interviewer will ask about
+```bash
+uvicorn backend.main:app --host 0.0.0.0 --port 8811
+```
 
-1. **No real satellite tasking or live AIS ingestion** — by design, see above.
-2. **Spoofing detection is a heuristic, not a signal-analysis solution.** Real
-   AIS spoofing detection uses multi-receiver time-difference-of-arrival (TDOA)
-   analysis on the radio signal itself. What's here (implausible speed/position
-   jumps) catches sloppy spoofing, not sophisticated spoofing.
-3. **SQLite, not PostGIS.** Fine for an MVP demo; `db.py` documents exactly
-   what changes for a Postgres+PostGIS swap (geometry columns instead of float
-   lat/lon, spatial indexes instead of Python-side haversine).
-4. **No task queue.** Real ingestion needs Celery/RabbitMQ workers polling a
-   live feed on a schedule — right now `/simulate/run` does everything
-   synchronously in one request, which is fine for a few thousand positions
-   but won't scale to a real multi-day AIS volume (millions of pings/day
-   globally).
-5. **No auth, no multi-agency access control.** A real coast-guard dashboard
-   needs role-based access and audit logging on who queried/tasked what.
+API docs are available at `http://127.0.0.1:8811/docs`.
 
-## Roadmap to "full version" (from the pitch doc)
+## Run Frontend
 
-- Swap synthetic AIS for a real feed (AISHub community feed is the cheapest
-  real entry point) via a Celery beat schedule.
-- Fine-tune a detector on xView3-SAR and swap it in for `generate_sar_passes`.
-- Move to Postgres+PostGIS; replace haversine loops with `ST_DWithin` queries.
-- Add a scoring/priority model for interdiction tasking (which dark contact
-  gets a patrol boat sent first) — this is a legitimately novel research
-  contribution if you want a paper out of this (maritime anomaly detection +
-  interdiction-tasking optimization is a thinner literature than detection alone).
+```bash
+cd frontend
+npm run dev
+```
+
+Open `http://localhost:3000`. The dashboard talks to `http://127.0.0.1:8811`.
+
+## Core Endpoints
+
+- `GET /health`
+- `POST /simulate/run`
+- `GET /runs`
+- `GET /runs/latest`
+- `GET /runs/{run_id}`
+- `GET /runs/{run_id}/vessels`
+- `GET /runs/{run_id}/ais`
+- `GET /runs/{run_id}/sar`
+- `GET /runs/{run_id}/anomalies`
+- `GET /runs/{run_id}/dark-vessels`
+- `GET /runs/{run_id}/metrics`
+- `GET /runs/{run_id}/geojson`
+- `GET /runs/{run_id}/export/alerts.csv`
+
+## Demo Flow
+
+1. Start the backend and frontend.
+2. Click `Re-run Simulation`.
+3. Inspect the restricted zone, AIS tracks, SAR detections, anomaly markers, and red dark-vessel candidates.
+4. Open a dark-vessel popup and read the no-AIS-match explanation.
+5. Review precision, recall, and F1 against synthetic truth.
+
+## Known Limitations
+
+- Synthetic AIS/SAR only.
+- Spoofing detection is heuristic, based on physically implausible jumps.
+- SQLite is fine locally but should become Postgres/PostGIS for real spatial workloads.
+- `/simulate/run` is synchronous; production ingestion needs workers.
+- No auth/RBAC, alert acknowledgement, or audit logging yet.
+
+## Swap-In Path To Production
+
+- Real AIS provider: add an ingestion adapter for AISHub, MarineTraffic, Spire, or receiver-network AIS and write rows to `ais_positions`.
+- Real SAR detector: write xView3/Sentinel-1 detector outputs into `sar_detections`.
+- Database: migrate to Postgres/PostGIS and replace Python distance loops with spatial indexes and `ST_DWithin`.
+- Workers: move ingestion and detection to Celery/RabbitMQ or a similar queue.
+- Security: add auth, RBAC, agency scopes, and audit logs.
+
+## Tests
+
+```bash
+pytest
+```
+
+## Interview Talking Points
+
+- The MVP is honest about synthetic data but uses production-shaped boundaries.
+- The generator can be removed without rewriting anomaly or correlation logic.
+- Alerts are explainable, not just model scores.
+- Metrics are computed only because synthetic truth exists; operational deployments would need analyst feedback loops.
