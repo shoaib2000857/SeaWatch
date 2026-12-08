@@ -106,3 +106,5 @@ pytest
 - The generator can be removed without rewriting anomaly or correlation logic.
 - Alerts are explainable, not just model scores.
 - Metrics are computed only because synthetic truth exists; operational deployments would need analyst feedback loops.
+
+_Last reviewed: 2026-12-08_
